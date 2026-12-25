@@ -29,7 +29,10 @@
 //	      --tla-code-file=var[=filename]
 //	                                Set top-level arg code from a file (filename
 //	                                from env if omitted)
-//	      --listen=":10389"         Listen address
+//	      --listen=":10389"         LDAP listen address, empty to disable
+//	      --listen-tls=STRING       LDAPS listen address, empty to disable
+//	      --tls-cert=STRING         TLS certificate file, also enables StartTLS
+//	      --tls-key=STRING          TLS private key file
 //	      --idle-timeout=15m        Idle timeout (0 to disable)
 //	      --write-timeout=30s       Write timeout (0 to disable)
 //	      --log-level="info"        Log messages of level and higher
@@ -108,5 +111,9 @@ func (cli *CLI) Run() error {
 
 	slog.Info("Entries loaded", "count", len(entries))
 
-	return NewServer(db, cli.Server).Run(ctx)
+	server, err := NewServer(db, cli.Server)
+	if err != nil {
+		return err
+	}
+	return server.Run(ctx)
 }

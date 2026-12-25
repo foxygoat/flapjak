@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"iter"
@@ -24,39 +25,95 @@ type Server struct {
 }
 
 type ServerConfig struct {
-	Listen       string        `default:":10389" help:"Listen address"`
+	Listen       string        `default:":10389" help:"LDAP listen address, empty to disable"`
+	ListenTLS    string        `name:"listen-tls" help:"LDAPS listen address, empty to disable"`
+	TLSCert      string        `name:"tls-cert" type:"existingfile" help:"TLS certificate file, also enables StartTLS"`
+	TLSKey       string        `name:"tls-key" type:"existingfile" help:"TLS private key file"`
 	IdleTimeout  time.Duration `default:"15m" help:"Idle timeout (0 to disable)"`
 	WriteTimeout time.Duration `default:"30s" help:"Write timeout (0 to disable)"`
 }
 
+// AfterApply reports an unusable combination of flags before the entries are
+// loaded. NewServer checks again for a config kong did not fill in.
+func (c ServerConfig) AfterApply() error { return c.validate() }
+
+func (c ServerConfig) validate() error {
+	switch {
+	case c.Listen == "" && c.ListenTLS == "":
+		return errors.New("no address to listen on: set --listen or --listen-tls")
+	case c.TLSCert == "" && c.TLSKey == "":
+		if c.ListenTLS != "" {
+			return errors.New("--listen-tls needs --tls-cert and --tls-key")
+		}
+	case c.TLSCert == "" || c.TLSKey == "":
+		return errors.New("--tls-cert and --tls-key must be given together")
+	}
+	return nil
+}
+
+// tlsConfig loads the key pair shared by LDAPS and StartTLS. It returns nil if
+// none is configured, which leaves both unavailable.
+func (c ServerConfig) tlsConfig() (*tls.Config, error) {
+	if c.TLSCert == "" {
+		return nil, nil //nolint:nilnil // no TLS is not an error
+	}
+	cert, err := tls.LoadX509KeyPair(c.TLSCert, c.TLSKey)
+	if err != nil {
+		return nil, fmt.Errorf("could not load TLS key pair: %w", err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil
+}
+
 // NewServer returns a Server serving db.
-func NewServer(db *DB, config ServerConfig) *Server {
+func NewServer(db *DB, config ServerConfig) (*Server, error) {
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
+	tlsConfig, err := config.tlsConfig()
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
 		config: config,
 		ldap: &ldap.Server{
 			Handler:      &Handler{db: db},
+			TLSConfig:    tlsConfig,
 			IdleTimeout:  config.IdleTimeout,
 			WriteTimeout: config.WriteTimeout,
 		},
-	}
+	}, nil
 }
 
-// Run serves LDAP on s.config.Listen until ctx is cancelled, or until the
-// listener fails on its own. On cancellation, open connections are given
-// shutdownGrace to finish what they are doing before they are dropped.
+// Run serves LDAP on s.config.Listen and LDAPS on s.config.ListenTLS until ctx
+// is cancelled, or until a listener fails on its own. On cancellation, open
+// connections are given shutdownGrace to finish what they are doing before
+// they are dropped.
 func (s *Server) Run(ctx context.Context) error {
-	// The listener takes no context: a server is stopped by Shutdown or
+	// The listeners take no context: a server is stopped by Shutdown or
 	// Close, which distinguish a graceful stop from an immediate one where
 	// a cancelled context could not.
-	served := make(chan error, 1)
-	go func() { served <- s.ldap.ListenAndServe(s.config.Listen) }() //nolint:contextcheck // see above
+	var listeners []func() error
+	if s.config.Listen != "" {
+		listeners = append(listeners, func() error { return s.ldap.ListenAndServe(s.config.Listen) }) //nolint:contextcheck // see above
+	}
+	if s.config.ListenTLS != "" {
+		listeners = append(listeners, func() error { return s.ldap.ListenAndServeTLS(s.config.ListenTLS) }) //nolint:contextcheck // see above
+	}
 
+	served := make(chan error, len(listeners))
+	for _, listen := range listeners {
+		go func() { served <- listen() }()
+	}
+
+	var err error
+	pending := len(listeners)
 	select {
 	case <-ctx.Done():
-	case err := <-served:
+	case err = <-served:
 		// Stopping by itself is always a failure; a deliberate stop
-		// only comes from the Shutdown below.
-		return err
+		// only comes from the Shutdown below. The other listener is
+		// shut down too rather than serving only some of the addresses.
+		pending--
 	}
 	slog.Info("Shutting down", "grace", shutdownGrace)
 
@@ -66,7 +123,6 @@ func (s *Server) Run(ctx context.Context) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 
-	var err error
 	if serr := s.ldap.Shutdown(shutdownCtx); serr != nil { //nolint:contextcheck // see above
 		// Either the grace period expired with operations still
 		// running or a listener would not close. Close drops whatever
@@ -75,10 +131,12 @@ func (s *Server) Run(ctx context.Context) error {
 		// only a log line. The wrap is deliberately neutral, since the
 		// cause is usually a bare context.DeadlineExceeded.
 		slog.Warn("Shutdown incomplete, closing connections", "error", serr)
-		err = errors.Join(fmt.Errorf("graceful shutdown: %w", serr), s.ldap.Close())
+		err = errors.Join(err, fmt.Errorf("graceful shutdown: %w", serr), s.ldap.Close())
 	}
-	if lerr := <-served; !errors.Is(lerr, ldap.ErrServerClosed) {
-		err = errors.Join(err, lerr)
+	for range pending {
+		if lerr := <-served; !errors.Is(lerr, ldap.ErrServerClosed) {
+			err = errors.Join(err, lerr)
+		}
 	}
 	return err
 }
