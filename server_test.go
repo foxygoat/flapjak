@@ -546,7 +546,7 @@ func writeKeyPair(t *testing.T) (certFile, keyFile string) {
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
@@ -579,6 +579,16 @@ func TestServerConfigValidate(t *testing.T) {
 		"ldaps without keypair": {ServerConfig{ListenTLS: ":10636"}, true},
 		"cert without key":      {ServerConfig{Listen: ":10389", TLSCert: certFile}, true},
 		"key without cert":      {ServerConfig{Listen: ":10389", TLSKey: keyFile}, true},
+		"optional client cert": {ServerConfig{
+			Listen: ":10389", TLSCert: certFile, TLSKey: keyFile, TLSClientCA: []string{certFile},
+		}, false},
+		"required client cert": {ServerConfig{
+			Listen: ":10389", TLSCert: certFile, TLSKey: keyFile, TLSClientCA: []string{certFile}, TLSRequireClientCert: true,
+		}, false},
+		"client CA without key pair": {ServerConfig{Listen: ":10389", TLSClientCA: []string{certFile}}, true},
+		"client cert without CA": {ServerConfig{
+			Listen: ":10389", TLSCert: certFile, TLSKey: keyFile, TLSRequireClientCert: true,
+		}, true},
 	}
 
 	for name, tt := range tests {
@@ -613,6 +623,14 @@ func TestServerConfigTLSConfig(t *testing.T) {
 		is := is.New(t)
 		otherCert, _ := writeKeyPair(t)
 		_, err := NewServer(NewDB(), ServerConfig{Listen: ":10389", TLSCert: otherCert, TLSKey: keyFile})
+		is.True(err != nil)
+	})
+
+	t.Run("client CA without certificates", func(t *testing.T) {
+		is := is.New(t)
+		_, err := NewServer(NewDB(), ServerConfig{
+			Listen: ":10389", TLSCert: certFile, TLSKey: keyFile, TLSClientCA: []string{certFile, keyFile},
+		})
 		is.True(err != nil)
 	})
 }

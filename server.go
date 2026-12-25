@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"iter"
 	"log/slog"
+	"os"
 	"slices"
 	"time"
 
@@ -25,12 +27,14 @@ type Server struct {
 }
 
 type ServerConfig struct {
-	Listen       string        `default:":10389" help:"LDAP listen address, empty to disable"`
-	ListenTLS    string        `name:"listen-tls" help:"LDAPS listen address, empty to disable"`
-	TLSCert      string        `name:"tls-cert" type:"existingfile" help:"TLS certificate file, also enables StartTLS"`
-	TLSKey       string        `name:"tls-key" type:"existingfile" help:"TLS private key file"`
-	IdleTimeout  time.Duration `default:"15m" help:"Idle timeout (0 to disable)"`
-	WriteTimeout time.Duration `default:"30s" help:"Write timeout (0 to disable)"`
+	Listen               string        `default:":10389" help:"LDAP listen address, empty to disable"`
+	ListenTLS            string        `name:"listen-tls" help:"LDAPS listen address, empty to disable"`
+	TLSCert              string        `name:"tls-cert" type:"existingfile" help:"TLS certificate file, also enables StartTLS"`
+	TLSKey               string        `name:"tls-key" type:"existingfile" help:"TLS private key file"`
+	TLSClientCA          []string      `name:"tls-client-ca" type:"existingfile" placeholder:"FILE" help:"CA certificate files for verifying client certificates"`
+	TLSRequireClientCert bool          `name:"tls-require-client-cert" help:"Refuse TLS connections without a client certificate"`
+	IdleTimeout          time.Duration `default:"15m" help:"Idle timeout (0 to disable)"`
+	WriteTimeout         time.Duration `default:"30s" help:"Write timeout (0 to disable)"`
 }
 
 // AfterApply reports an unusable combination of flags before the entries are
@@ -41,6 +45,10 @@ func (c ServerConfig) validate() error {
 	switch {
 	case c.Listen == "" && c.ListenTLS == "":
 		return errors.New("no address to listen on: set --listen or --listen-tls")
+	case c.TLSRequireClientCert && len(c.TLSClientCA) == 0:
+		return errors.New("--tls-require-client-cert needs --tls-client-ca")
+	case len(c.TLSClientCA) > 0 && c.TLSCert == "":
+		return errors.New("--tls-client-ca needs --tls-cert and --tls-key")
 	case c.TLSCert == "" && c.TLSKey == "":
 		if c.ListenTLS != "" {
 			return errors.New("--listen-tls needs --tls-cert and --tls-key")
@@ -61,7 +69,34 @@ func (c ServerConfig) tlsConfig() (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not load TLS key pair: %w", err)
 	}
-	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil
+	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	if len(c.TLSClientCA) == 0 {
+		return config, nil
+	}
+
+	config.ClientCAs, err = loadCertPool(c.TLSClientCA)
+	if err != nil {
+		return nil, fmt.Errorf("could not load client CA: %w", err)
+	}
+	config.ClientAuth = tls.VerifyClientCertIfGiven
+	if c.TLSRequireClientCert {
+		config.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	return config, nil
+}
+
+func loadCertPool(filenames []string) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	for _, filename := range filenames {
+		pemCerts, err := os.ReadFile(filename)
+		if err != nil {
+			return nil, err
+		}
+		if !pool.AppendCertsFromPEM(pemCerts) {
+			return nil, fmt.Errorf("no certificates in %s", filename)
+		}
+	}
+	return pool, nil
 }
 
 // NewServer returns a Server serving db.
@@ -156,14 +191,17 @@ type Handler struct {
 }
 
 // Bind authenticates against the password held in the entry named by the bind
-// DN. An empty name and password is an anonymous bind, which is allowed.
+// DN, or for a SASL EXTERNAL bind, against the client's TLS certificate. An
+// empty name and password is an anonymous bind, which is allowed.
 func (h *Handler) Bind(_ context.Context, r *ldap.BindRequest) error {
 	switch {
 	case r.SASL():
-		// flapjak authenticates against the password in an entry, so it
-		// implements no SASL mechanism. This case must come first: a
-		// SASL bind also has an empty Name and Password, and would
-		// otherwise be mistaken for an anonymous one and succeed.
+		// This case must come first: a SASL bind also has an empty Name
+		// and Password, and would otherwise be mistaken for an anonymous
+		// one and succeed.
+		if r.Mechanism == mechanismExternal {
+			return bindExternal(r)
+		}
 		return &ldap.Error{
 			Code:       ldap.AuthMethodNotSupported,
 			Diagnostic: r.Mechanism + " is not supported",
