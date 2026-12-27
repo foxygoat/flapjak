@@ -2,13 +2,23 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha1" //nolint:gosec // matching the scheme the server implements
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"log/slog"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -48,8 +58,10 @@ func startFlapjak(t *testing.T, entriesJSON string) *goldap.Conn {
 
 	// Driven through the embedded server so the test can supply its own
 	// listener and discover the port; Run listens on the configured address.
-	cfg := ServerConfig{IdleTimeout: 15 * time.Minute, WriteTimeout: 30 * time.Second}
-	srv := NewServer(db, cfg).ldap
+	cfg := ServerConfig{Listen: "127.0.0.1:0", IdleTimeout: 15 * time.Minute, WriteTimeout: 30 * time.Second}
+	server, err := NewServer(db, cfg)
+	is.NoErr(err)
+	srv := server.ldap
 	srv.Logger = slog.New(slog.DiscardHandler)
 
 	var lc net.ListenConfig
@@ -300,10 +312,12 @@ func TestServerTimeouts(t *testing.T) {
 	is := is.New(t)
 
 	cfg := ServerConfig{
+		Listen:       ":10389",
 		IdleTimeout:  5 * time.Minute,
 		WriteTimeout: 45 * time.Second,
 	}
-	s := NewServer(NewDB(), cfg)
+	s, err := NewServer(NewDB(), cfg)
+	is.NoErr(err)
 	is.Equal(s.ldap.IdleTimeout, cfg.IdleTimeout)
 	is.Equal(s.ldap.WriteTimeout, cfg.WriteTimeout)
 }
@@ -389,17 +403,13 @@ func TestRunReportsIncompleteShutdown(t *testing.T) {
 	}
 	is.NoErr(db.AddEntries(entries))
 
-	// Run takes an address rather than a listener, so the port must be
-	// chosen up front and released for Run to claim.
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	addr := freeAddr(t)
+	server, err := NewServer(db, ServerConfig{Listen: addr})
 	is.NoErr(err)
-	addr := ln.Addr().String()
-	is.NoErr(ln.Close())
 
 	ctx, cancel := context.WithCancel(t.Context())
 	runErr := make(chan error, 1)
-	go func() { runErr <- NewServer(db, ServerConfig{Listen: addr}).Run(ctx) }()
+	go func() { runErr <- server.Run(ctx) }()
 
 	var nc net.Conn
 	var d net.Dialer
@@ -501,5 +511,219 @@ func TestBindErrorsCarryTheirCause(t *testing.T) {
 				is.True(err.Error() != lerr.Error()) // a cause rode along
 			}
 		})
+	}
+}
+
+// freeAddr returns a loopback address with a free port. Run takes an address
+// rather than a listener, so the port must be chosen up front and released for
+// Run to claim.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	return addr
+}
+
+// writeKeyPair writes a self-signed certificate for 127.0.0.1 and its key to
+// the test's temporary directory and returns their paths.
+func writeKeyPair(t *testing.T) (certFile, keyFile string) {
+	t.Helper()
+	is := is.New(t)
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	is.NoErr(err)
+
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "flapjak test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	is.NoErr(err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	is.NoErr(err)
+
+	dir := t.TempDir()
+	certFile = filepath.Join(dir, "cert.pem")
+	keyFile = filepath.Join(dir, "key.pem")
+	is.NoErr(os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	is.NoErr(os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
+	return certFile, keyFile
+}
+
+func TestServerConfigValidate(t *testing.T) {
+	certFile, keyFile := writeKeyPair(t)
+
+	tests := map[string]struct {
+		cfg     ServerConfig
+		wantErr bool
+	}{
+		"plain only":            {ServerConfig{Listen: ":10389"}, false},
+		"ldaps with key pair":   {ServerConfig{ListenTLS: ":10636", TLSCert: certFile, TLSKey: keyFile}, false},
+		"starttls on plain":     {ServerConfig{Listen: ":10389", TLSCert: certFile, TLSKey: keyFile}, false},
+		"both listeners":        {ServerConfig{Listen: ":10389", ListenTLS: ":10636", TLSCert: certFile, TLSKey: keyFile}, false},
+		"zero value":            {ServerConfig{}, true},
+		"ldaps without keypair": {ServerConfig{ListenTLS: ":10636"}, true},
+		"cert without key":      {ServerConfig{Listen: ":10389", TLSCert: certFile}, true},
+		"key without cert":      {ServerConfig{Listen: ":10389", TLSKey: keyFile}, true},
+		"optional client cert": {ServerConfig{
+			Listen: ":10389", TLSCert: certFile, TLSKey: keyFile, TLSClientCA: []string{certFile},
+		}, false},
+		"required client cert": {ServerConfig{
+			Listen: ":10389", TLSCert: certFile, TLSKey: keyFile, TLSClientCA: []string{certFile}, TLSRequireClientCert: true,
+		}, false},
+		"client CA without key pair": {ServerConfig{Listen: ":10389", TLSClientCA: []string{certFile}}, true},
+		"client cert without CA": {ServerConfig{
+			Listen: ":10389", TLSCert: certFile, TLSKey: keyFile, TLSRequireClientCert: true,
+		}, true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			is.Equal(tt.cfg.AfterApply() != nil, tt.wantErr)
+			_, err := NewServer(NewDB(), tt.cfg)
+			is.Equal(err != nil, tt.wantErr)
+		})
+	}
+}
+
+func TestServerConfigTLSConfig(t *testing.T) {
+	certFile, keyFile := writeKeyPair(t)
+
+	t.Run("no certificate", func(t *testing.T) {
+		is := is.New(t)
+		s, err := NewServer(NewDB(), ServerConfig{Listen: ":10389"})
+		is.NoErr(err)
+		is.True(s.ldap.TLSConfig == nil) // StartTLS is refused
+	})
+
+	t.Run("key pair", func(t *testing.T) {
+		is := is.New(t)
+		s, err := NewServer(NewDB(), ServerConfig{Listen: ":10389", TLSCert: certFile, TLSKey: keyFile})
+		is.NoErr(err)
+		is.True(s.ldap.TLSConfig != nil)
+		is.Equal(len(s.ldap.TLSConfig.Certificates), 1)
+	})
+
+	t.Run("mismatched pair", func(t *testing.T) {
+		is := is.New(t)
+		otherCert, _ := writeKeyPair(t)
+		_, err := NewServer(NewDB(), ServerConfig{Listen: ":10389", TLSCert: otherCert, TLSKey: keyFile})
+		is.True(err != nil)
+	})
+
+	t.Run("client CA without certificates", func(t *testing.T) {
+		is := is.New(t)
+		_, err := NewServer(NewDB(), ServerConfig{
+			Listen: ":10389", TLSCert: certFile, TLSKey: keyFile, TLSClientCA: []string{certFile, keyFile},
+		})
+		is.True(err != nil)
+	})
+}
+
+// dialLDAP connects to url, retrying while Run starts listening.
+func dialLDAP(t *testing.T, url string, opts ...goldap.DialOpt) *goldap.Conn {
+	t.Helper()
+	var c *goldap.Conn
+	var err error
+	for range 100 {
+		if c, err = goldap.DialURL(url, opts...); err == nil {
+			t.Cleanup(func() { _ = c.Close() })
+			return c
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("dial %s: %v", url, err)
+	return nil
+}
+
+// TestRunServesTLS checks that Run serves LDAPS on --listen-tls and answers
+// StartTLS on --listen with the same certificate.
+func TestRunServesTLS(t *testing.T) {
+	is := is.New(t)
+
+	logger := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	t.Cleanup(func() { slog.SetDefault(logger) })
+
+	certFile, keyFile := writeKeyPair(t)
+	certPEM, err := os.ReadFile(certFile)
+	is.NoErr(err)
+	roots := x509.NewCertPool()
+	is.True(roots.AppendCertsFromPEM(certPEM))
+	clientConfig := &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}
+
+	cfg := ServerConfig{Listen: freeAddr(t), ListenTLS: freeAddr(t), TLSCert: certFile, TLSKey: keyFile}
+	server, err := NewServer(NewDB(), cfg)
+	is.NoErr(err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	runErr := make(chan error, 1)
+	go func() { runErr <- server.Run(ctx) }()
+
+	ldaps := dialLDAP(t, "ldaps://"+cfg.ListenTLS, goldap.DialWithTLSConfig(clientConfig))
+	_, ok := ldaps.TLSConnectionState()
+	is.True(ok)
+	_, err = ldaps.WhoAmI(nil)
+	is.NoErr(err)
+
+	plain := dialLDAP(t, "ldap://"+cfg.Listen)
+	is.NoErr(plain.StartTLS(clientConfig))
+	_, ok = plain.TLSConnectionState()
+	is.True(ok)
+	_, err = plain.WhoAmI(nil)
+	is.NoErr(err)
+
+	cancel()
+	select {
+	case err := <-runErr:
+		is.NoErr(err)
+	case <-time.After(testWait):
+		t.Fatal("Run did not return")
+	}
+}
+
+// TestRunStopsWhenAListenerFails checks that a listener failing on its own
+// stops the other, rather than serving only some of the addresses asked for.
+func TestRunStopsWhenAListenerFails(t *testing.T) {
+	is := is.New(t)
+
+	logger := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	t.Cleanup(func() { slog.SetDefault(logger) })
+
+	// Hold the LDAPS address so that its listener cannot start.
+	var lc net.ListenConfig
+	busy, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	is.NoErr(err)
+	t.Cleanup(func() { _ = busy.Close() })
+
+	certFile, keyFile := writeKeyPair(t)
+	cfg := ServerConfig{Listen: freeAddr(t), ListenTLS: busy.Addr().String(), TLSCert: certFile, TLSKey: keyFile}
+	server, err := NewServer(NewDB(), cfg)
+	is.NoErr(err)
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- server.Run(t.Context()) }()
+
+	select {
+	case err := <-runErr:
+		is.True(errors.Is(err, syscall.EADDRINUSE))
+	case <-time.After(testWait):
+		t.Fatal("Run did not return")
 	}
 }
